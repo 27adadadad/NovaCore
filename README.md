@@ -1,239 +1,49 @@
 # NovaCore
 
-NovaCore is a terminal AI coding assistant built from scratch as a learning-focused implementation. It combines an OpenAI-compatible model client, a multi-turn tool loop, persistent sessions, durable memory, isolated subagents, MCP tools, and an optional Textual interface.
+面向代码任务的终端 AI Agent，基于 DashScope 的 OpenAI-compatible 接口，提供工具调用、MCP 扩展、会话恢复、上下文压缩和可选长期记忆。
 
-The current scope is a single-process coding agent that can be understood and extended without relying on a large framework.
+## 核心能力
 
-## Highlights
+- **写入后诊断**：`WriteFile` 区分保存结果与校验结果，自动检查 Python／JSON，并支持可选 Ruff 静态分析；不会执行目标代码。见 [文件写入反馈](docs/write-feedback.md)。
+- **任务状态反馈**：按变化追加面向模型的运行状态，跟踪各工具调用尝试次数、最近操作和校验结果，拦截连续相同失败；会话恢复与压缩保留最新状态。见 [任务状态](docs/task-state.md)。
+- **按需工具发现**：扩展工具可延迟注册，通过 `ToolSearch` 检索后再暴露对应 schema。采用词法匹配，不等同于通用语义检索。
+- **流式工具调用**：解析文本增量与工具参数分片，完整参数组装后交由工具执行链路处理。
+- **上下文管理**：摘要较早的消息，保留近期原文；压缩切分边界向前对齐，避免拆开工具调用及结果。
+- **会话恢复**：保存消息历史，恢复时根据保留的历史工具调用激活相关工具。仅发现但未调用的工具、已被摘要移除的调用不保证恢复激活状态。
+- **权限与隔离**：工具执行经过 Hook、危险命令检测、路径沙箱和权限模式判断；已有 Team 功能使用独立 Git Worktree。
+- **可选长期记忆**：默认关闭，可通过 `AUTO_MEMORY_ENABLED=true` 开启稳定信息提取；候选经字段、长度和敏感信息过滤后写入。
 
-- OpenAI-compatible DashScope client with normal and streaming responses
-- Multi-turn Agent loop with structured tool calls and tool-result feedback
-- ReadFile, WriteFile, Glob, Grep, and Bash tools
-- Permission modes, dangerous-command detection, and project path boundaries
-- Textual TUI and non-interactive CLI modes
-- Context compaction and JSONL Session persistence/resume
-- Project-level and user-level durable Memory
-- Built-in, user, and project Agent/Skill definitions with hot reload
-- Foreground, background, forked, and Worktree-isolated subagents
-- MCP stdio clients with paginated tool discovery
-- In-process Teams with persistent tasks, Mailbox messages, Sessions, and Worktrees
-- Hooks and parent/child Agent traces
-- Deferred MCP and Teams schemas loaded on demand through ToolSearch
+## 安装
 
-## Runtime Flow
-
-```text
-CLI or TUI prompt
-    -> ConversationManager
-    -> Agent loop
-    -> model client
-    -> text response, or one or more tool requests
-    -> permission and path checks
-    -> ToolRegistry / MCP / child Agent / Team
-    -> tool results return to ConversationManager
-    -> next model turn
-    -> final response
-```
-
-`Session` stores conversation history. `Memory` stores durable facts and preferences across Sessions. Teams and background tasks return results to the parent Conversation as structured notifications.
-
-## Requirements
-
-- Python 3.11 or newer
-- A DashScope API key
-- Git when using Worktree-isolated subagents or Teams
-
-## Setup
-
-Run these commands from the repository root:
+需要 Python 3.11 或更高版本。在仓库根目录执行：
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-$env:DASHSCOPE_API_KEY = "<your-api-key>"
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m novacore --help
 ```
 
-The `.env.example` file documents the required variable, but NovaCore does not automatically load `.env` files. Set the variable in the current shell or through your own environment manager.
+安装会从包源获取依赖。正常模型运行需要自行在环境中配置 `DASHSCOPE_API_KEY`；项目不会自动读取 `.env`。不要将真实密钥写入源码、文档或 Git。
 
-Never commit, log, or share a real API key.
+## 使用
 
-## Run
-
-Start the Textual interface:
+启动终端交互界面：
 
 ```powershell
-python -m novacore
+.\.venv\Scripts\python.exe -m novacore
 ```
 
-Run one non-streaming prompt:
+提交单次任务并流式显示：
 
 ```powershell
-python -m novacore -p "Summarize novacore/agent.py"
+.\.venv\Scripts\python.exe -m novacore --stream -p "说明当前项目的主要模块和调用链"
 ```
 
-Stream one prompt:
+安装后也可使用 `.\.venv\Scripts\novacore.exe`。会话恢复、权限模式与 MCP 配置示例见 [使用说明](docs/demo.md)。
 
-```powershell
-python -m novacore -p "Summarize novacore/agent.py" --stream
-```
+## 文档与边界
 
-Resume a Session:
+- [架构说明](docs/architecture.md)
+- [工具治理与安全边界](docs/security.md)
 
-```powershell
-python -m novacore --resume <session-id>
-```
-
-Select a permission mode:
-
-```powershell
-python -m novacore --permission-mode default
-python -m novacore --permission-mode acceptEdits
-python -m novacore --permission-mode bypassPermissions
-```
-
-`bypassPermissions` should only be used in a trusted environment. Worktree agents still enforce their isolated path boundary.
-
-## Local Commands
-
-Local slash commands are available in the TUI and through `-p`:
-
-```text
-/help
-/status
-/tasks
-/cancel <background-task-id>
-/compact
-/memory [all|project|user]
-/team
-/team cancel <shared-task-id>
-/team resume <teammate-id>
-```
-
-For example:
-
-```powershell
-python -m novacore -p "/status"
-python -m novacore -p "/memory project"
-```
-
-## Deferred Tools
-
-MCP tools and Teams management tools are registered as deferred tools. They do not appear in every model request. The model first calls `ToolSearch`; matching full schemas become available on the next model turn.
-
-An exact discovery query looks like:
-
-```text
-select:TeamStatus,TeamTaskCreate
-```
-
-This keeps the default tool schema small while still allowing a Session to restore tools it has already used.
-
-## Deferred Tool Benchmark
-
-The included 100-tool fixture measures the payload reduction from deferred
-schema discovery. Activating three matched schemas reduces the serialized
-payload from 32,701 bytes to 982 bytes, or about 97% less data. The reported
-token count is an estimate calculated as UTF-8 bytes divided by four; it is
-not a provider billing measurement.
-
-Reproduce the result:
-
-```powershell
-python -m benchmarks.tool_discovery --fixture benchmarks/fixtures/tools_100.json --output benchmarks/results/tool_discovery.json
-```
-
-## MCP
-
-Start NovaCore with the public example MCP configuration:
-
-```powershell
-python -m novacore --mcp-config novacore/examples/mcp.example.json
-```
-
-The example connects the local echo server in `novacore/examples/mcp_echo_server.py`. Local MCP configuration may contain commands, paths, environment variables, or credentials and should not be committed.
-
-## Memory
-
-NovaCore provides two fixed Memory scopes:
-
-```text
-Project: .novacore/memory/MEMORY.md
-User:    ~/.novacore/memory/MEMORY.md
-```
-
-`RecallMemory` reads or searches Memory. `Remember` appends a durable entry and is treated as a write operation by the permission system. Startup injection and tool output are bounded so Memory cannot consume the entire model context.
-
-Memory is separate from JSONL Sessions: resuming a Session restores conversation history, while Memory is loaded independently at startup.
-
-## Automatic Memory
-
-Automatic memory extraction is disabled by default. When enabled, a successful
-prompt schedules a background extraction task, so durable-memory processing
-does not block the main answer. At most one to three candidates are accepted
-per turn; candidates must pass strict JSON validation and sensitive-information
-filtering before an idempotent upsert to project or user `MEMORY.md`.
-
-```powershell
-$env:AUTO_MEMORY_ENABLED = "true"
-$env:AUTO_MEMORY_MAX_CANDIDATES = "3"
-```
-
-## Agents And Skills
-
-Definitions use this precedence order:
-
-```text
-project > user > built-in
-```
-
-Paths:
-
-```text
-Project Agent: .novacore/agents/*.md
-User Agent:    ~/.novacore/agents/*.md
-Project Skill: .novacore/skills/*/SKILL.md
-User Skill:    ~/.novacore/skills/*/SKILL.md
-```
-
-Examples are available in `novacore/examples/agents/` and `novacore/examples/skills/`. Adding, modifying, renaming, or removing a definition updates the loader catalog without restarting NovaCore.
-
-Child Agents cannot recursively call `Agent` or Teams management tools. Worktree teammates receive independent Conversations, Sessions, path-restricted tools, and Git Worktrees.
-
-## Runtime Data And Security
-
-Project runtime data lives under `.novacore/`, including Sessions, Memory, Teams, Mailboxes, and Worktrees. This directory must remain ignored by Git.
-
-NovaCore applies several boundaries:
-
-- Tool arguments are validated with Pydantic models.
-- Write and command tools pass through the permission checker.
-- File tools resolve paths against the active project or Worktree root.
-- Worktree cleanup preserves directories with uncommitted changes, new commits, or unreliable Git state.
-- Memory uses bounded UTF-8 files and atomic replacement.
-- API keys and local MCP credentials are not stored in Session or Memory automatically.
-
-## Documentation
-
-- [Architecture](docs/architecture.md)
-- [Security Boundaries](docs/security.md)
-- [Demo Guide](docs/demo.md)
-- [Verification Report](docs/verification-report.md)
-- [Resume-Verified Project Description](docs/resume-verified.md)
-
-## Project Status
-
-The single-process core is complete for the current learning scope. Platform-specific teammate backends such as tmux and iTerm2, concurrent execution of multiple tool calls within one model turn, and full compatibility with the reference project are intentionally out of scope.
-
-## Verification
-
-Run the automated test suite and reproduce the deferred-tool benchmark:
-
-```powershell
-python -m pytest tests -q
-python -m benchmarks.tool_discovery --fixture benchmarks/fixtures/tools_100.json --output benchmarks/results/tool_discovery.json
-```
-
-The current suite covers automatic memory extraction and scheduling, context
-compaction, permission boundaries, Worktree isolation, and deferred-tool
-payload measurement.
+当前仅支持 DashScope 的 OpenAI-compatible 接口。危险命令检测与路径沙箱属于应用层防线，不替代操作系统隔离；长期记忆的关键词过滤也不等同于完整脱敏方案。按需加载不保证费用、耗时或任务成功率改善。

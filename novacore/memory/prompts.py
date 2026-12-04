@@ -8,4 +8,3 @@ Return a JSON array. Every item must contain scope (user or project), category
 Never include credentials, tokens, passwords, complete source code, temporary
 debug output, or one-off task progress. Return [] when nothing should be saved.
 """
-

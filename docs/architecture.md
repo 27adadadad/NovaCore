@@ -25,4 +25,3 @@ Agent 在每轮请求前取得 Registry 中已发现工具的 schema。工具调
 ## Team
 
 Coordinator 创建并跟踪 teammate、任务、收件箱和持久化状态。Runtime Factory 为每位 teammate 创建绑定 Worktree 的工具注册表、权限检查器和对话运行时。
-

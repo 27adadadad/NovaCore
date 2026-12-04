@@ -55,4 +55,3 @@ class AutoMemoryRunner:
         tasks = tuple(self._tasks)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-

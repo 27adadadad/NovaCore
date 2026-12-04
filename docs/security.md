@@ -13,4 +13,3 @@ NovaCore 在工具执行前依次经过 Hook、危险命令检测、路径沙箱
 Team teammate 强制设置 `enforce_sandbox=True`，因此即使采用 `acceptEdits`，也不能写入主仓库外或兄弟 Worktree。
 
 这是一组应用层防线，不替代容器、虚拟机或操作系统级沙箱。
-

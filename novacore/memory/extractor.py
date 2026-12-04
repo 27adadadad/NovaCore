@@ -119,4 +119,3 @@ async def extract_and_store(
         saved.append(candidate)
 
     return tuple(saved)
-

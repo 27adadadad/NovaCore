@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import re
+import json
+import os
+
+from novacore.validation import validate_written_file
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +27,61 @@ SKIP_SEARCH_DIRS = {
     ".pytest_cache",
     ".mypy_cache",
 }
+
+_SEARCH_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "find": ("search", "lookup", "locate"),
+    "lookup": ("search", "find", "locate"),
+    "locate": ("search", "find", "lookup"),
+    "search": ("find", "lookup", "locate"),
+    "manual": ("documentation", "docs", "reference"),
+    "documentation": ("manual", "docs", "reference"),
+    "docs": ("manual", "documentation", "reference"),
+    "reference": ("manual", "documentation", "docs"),
+}
+_SEARCH_STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "for",
+    "from",
+    "in",
+    "into",
+    "of",
+    "on",
+    "or",
+    "something",
+    "the",
+    "through",
+    "to",
+    "with",
+}
+
+
+def _normalized_search_tokens(
+    text: str,
+    *,
+    expand_synonyms: bool,
+) -> list[str]:
+    """把查询和工具文本转换为稳定、可解释的检索词。"""
+
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    tokens = re.findall(r"[a-z0-9]+", spaced.lower())
+
+    normalized: list[str] = []
+    for token in tokens:
+        if token in _SEARCH_STOP_WORDS:
+            continue
+        if len(token) > 4 and token.endswith("s"):
+            token = token[:-1]
+        if token not in normalized:
+            normalized.append(token)
+
+        if expand_synonyms:
+            for synonym in _SEARCH_SYNONYMS.get(token, ()):
+                if synonym not in normalized:
+                    normalized.append(synonym)
+
+    return normalized
 
 
 def _resolve_work_path(
@@ -621,7 +680,9 @@ class WriteFile:
     name = "WriteFile"
     description = (
         "Write content to a file, creating parent "
-        "directories if needed. Overwrites existing files."
+        "directories if needed. Overwrites existing files. Returns JSON with "
+        "separate write_status and validation results. Saved does not mean "
+        "validated: fix reported diagnostics before claiming correctness."
     )
     category:ToolCategory = "write"
     params_model = WriteFileParams
@@ -629,7 +690,11 @@ class WriteFile:
     def __init__(
         self,
         work_dir: str | Path | None = None,
+        *,
+        enable_ruff: bool | None = None,
     ) -> None:
+        self.enable_ruff = (os.getenv("NOVACORE_RUFF_ENABLED", "false").lower() == "true"
+                            if enable_ruff is None else enable_ruff)
         self.work_dir = (
             Path(work_dir).expanduser().resolve()
             if work_dir is not None
@@ -680,12 +745,14 @@ class WriteFile:
                 is_error=True,
             )
         
-        return ToolResult(
-            output=(
-                f"Successfully wrote to "
-                f"{params.file_path}"
-            )
+        validation = await validate_written_file(
+            path, params.content, enable_ruff=self.enable_ruff,
         )
+        return ToolResult(output=json.dumps({
+            "write_status": "saved",
+            "file_path": params.file_path,
+            "validation": validation,
+        }, ensure_ascii=False))
     
 class Bash:
     name = "Bash"
@@ -702,8 +769,11 @@ class Bash:
         self.work_dir = (
             Path(work_dir).resolve()
             if work_dir is not None
-            else Path.cwd()
+            else Path.cwd().resolve()
         )
+        from novacore.shell_environment import shell_executable, environment_description
+        self.shell_executable = shell_executable()
+        self.description = type(self).description + environment_description(self.work_dir, self.shell_executable)
 
     def get_schema(self)->dict[str, Any]:
         schema = self.params_model.model_json_schema()
@@ -727,61 +797,63 @@ class Bash:
             MAX_COMMAND_TIMEOUT,
         )
 
-        process:asyncio.subprocess.Process | None = None
+        process = None
+        communication = None
+
+        def result(status, stdout=b'', stderr=b'', *, outcome='unknown', reason=''):
+            exit_code = process.returncode if process is not None else None
+            return ToolResult(output=json.dumps({
+                'status': status, 'exit_code': exit_code,
+                'stdout': stdout.decode('utf-8', errors='replace'),
+                'stderr': stderr.decode('utf-8', errors='replace'),
+                'output_encoding': 'utf-8 with replacement; native command encoding may differ',
+                'cwd': str(self.work_dir), 'shell': self.shell_executable,
+                'operation_outcome': outcome, 'reason': reason,
+            }, ensure_ascii=False), is_error=status != 'succeeded')
+
+        async def stop_direct_shell():
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
 
         try:
             process = await asyncio.create_subprocess_shell(
-                params.command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+                params.command, executable=self.shell_executable,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 cwd=self.work_dir,
             )
-
-            stdout, _ = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout,
-            )
-
+            communication = asyncio.create_task(process.communicate())
+            # Shield communicate so its captured bytes survive a timeout.
+            stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout)
+            ok = process.returncode == 0
+            return result('succeeded' if ok else 'failed', stdout, stderr,
+                          outcome='process_exited', reason='' if ok else 'Command returned nonzero exit status')
         except asyncio.TimeoutError:
-            if (
-                process is not None 
-                and process.returncode is None 
-            ):
-                process.kill()
-                await process.wait()
-
-            return ToolResult(
-                output=(
-                    f"Error: command timed out "
-                    f"after {timeout}s"
-                ),
-                is_error=True
-            )
-        
-        except Exception as exc:
-            return ToolResult(
-                output=f"Error executing command: {exc}",
-                is_error=True,
-            )
-
-        output = (
-            stdout.decode(errors="replace")
-            if stdout
-            else "(no output)"
-        )
-
-        exit_code = process.returncode or 0
-
-        if exit_code != 0:
-            output = (
-                f"{output.rstrip()}\n\n"
-                f"Exit code {exit_code}"
-            )
-
-        return ToolResult(
-            output=output,
-            is_error=False,
-        )
+            await stop_direct_shell()
+            stdout, stderr = b'', b''
+            try:
+                stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), 1.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+            return result('timed_out', stdout, stderr,
+                          reason=f'Command timed out after {timeout}s; direct shell stopped. Descendants may remain; side effects are unknown.')
+        except asyncio.CancelledError:
+            await stop_direct_shell()
+            raise  # Agent records cancellation; never fabricate a successful tool result.
+        except Exception:
+            await stop_direct_shell()
+            return result('spawn_error' if process is None else 'execution_error',
+                          reason='Command could not be started or collected; no automatic retry.')
+        finally:
+            if communication is not None and not communication.done():
+                communication.cancel()
+                try:
+                    await communication
+                except (asyncio.CancelledError, Exception):
+                    pass
 
 class ToolRegistry:
     def __init__(self)-> None:
@@ -894,17 +966,25 @@ class ToolRegistry:
         self,
         query: str,
         limit: int,
+        *,
+        expand_synonyms: bool = True,
     ) -> list[str]:
-        """按名称和描述对 deferred 工具进行简单相关性排序。"""
+        """按名称和描述对 deferred 工具进行可解释的词法排序。"""
 
-        terms = [
-            term
-            for term in re.split(
-                r"\s+",
-                query.strip().lower(),
+        if expand_synonyms:
+            terms = _normalized_search_tokens(
+                query,
+                expand_synonyms=True,
             )
-            if term
-        ]
+        else:
+            terms = [
+                term
+                for term in re.split(
+                    r"\s+",
+                    query.strip().lower(),
+                )
+                if term
+            ]
 
         if not terms:
             return []
@@ -913,15 +993,29 @@ class ToolRegistry:
 
         for name in self.get_deferred_tool_names():
             tool = self._tools[name]
-            lowered_name = name.lower()
-            haystack = (
-                f"{name} {tool.description}"
-                .lower()
-            )
+            if expand_synonyms:
+                name_terms = set(
+                    _normalized_search_tokens(
+                        name,
+                        expand_synonyms=True,
+                    )
+                )
+                description_terms = set(
+                    _normalized_search_tokens(
+                        tool.description,
+                        expand_synonyms=True,
+                    )
+                )
+            else:
+                name_terms = {name.lower()}
+                description_terms = {
+                    f"{name} {tool.description}".lower()
+                }
+
             score = sum(
-                3 if term in lowered_name else 1
+                3 if term in name_terms else 1
                 for term in terms
-                if term in haystack
+                if term in name_terms or term in description_terms
             )
 
             if score:
@@ -965,6 +1059,7 @@ class ToolRegistry:
     
 def create_default_registry(
     work_dir:str | Path | None = None,
+    *, read_only: bool = False,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -972,10 +1067,9 @@ def create_default_registry(
     )
     registry.register(Glob(work_dir=work_dir))
     registry.register(Grep(work_dir=work_dir))
-    registry.register(
-        WriteFile(work_dir=work_dir)
-    )
-    registry.register(Bash(work_dir=work_dir))
+    if not read_only:
+        registry.register(WriteFile(work_dir=work_dir))
+        registry.register(Bash(work_dir=work_dir))
     return registry
 
 

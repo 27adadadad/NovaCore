@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "novacore"
 version = "0.1.0"
@@ -12,14 +16,16 @@ dependencies = [
 ]
 
 [project.scripts]
-novacore = "novacore.__main__:main"
+novacore = "novacore.__main__:cli"
 
-[dependency-groups]
-dev = [
-    "pytest>=9.0.0",
-]
+[tool.setuptools.packages.find]
+include = ["novacore*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"novacore.agents.builtins" = ["*.md"]
+"novacore.skills.builtins" = ["*/SKILL.md"]
+"novacore.examples" = ["*.json", "agents/*.md", "skills/*/SKILL.md"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "--basetemp=.pytest-tmp"
